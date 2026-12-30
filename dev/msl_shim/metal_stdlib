@@ -1,0 +1,22 @@
+// Minimal stand-in for <metal_stdlib> so the shader can be syntax- and
+// type-checked as C++ on a machine without the Metal toolchain
+// (dev/check_msl_linux.sh). It is not a Metal compiler: Metal-specific rules
+// (address spaces, function constants, attributes) are not checked.
+#pragma once
+#include <cmath>
+#include <cstdint>
+#define kernel
+#define device
+#define constant
+#define thread
+#define threadgroup
+typedef unsigned int uint;
+struct uint2 { uint x, y; };
+struct half { float v; half() = default; half(float f) : v(f) {} operator float() const { return v; } };
+struct bfloat { float v; bfloat() = default; bfloat(float f) : v(f) {} operator float() const { return v; } };
+namespace metal {
+enum class mem_flags { mem_none, mem_threadgroup, mem_device };
+inline void threadgroup_barrier(mem_flags) {}
+inline float exp(float x) { return std::exp(x); }
+inline float simd_sum(float x) { return x; }
+}

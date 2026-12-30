@@ -1,0 +1,27 @@
+[general]
+name = "causal-conv1d"
+version = 1
+edition = 6
+license = "BSD-3-Clause"
+backends = ["metal"]
+
+[general.hub]
+repo-id = "yhna/causal-conv1d-metal"
+
+[torch]
+src = [
+    "torch-ext/torch_binding.cpp",
+    "torch-ext/torch_binding.h",
+]
+
+[kernel.causal_conv1d_metal]
+language = "cpp-metal"
+depends = ["torch"]
+include = [
+    "causal-conv1d-metal",
+    "torch-ext",
+]
+src = [
+    "causal-conv1d-metal/causal_conv1d_metal.mm",
+    "causal-conv1d-metal/causal_conv1d.metal",
+]
