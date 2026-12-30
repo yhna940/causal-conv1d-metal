@@ -181,13 +181,15 @@ NSUInteger off(const at::Tensor &t) {
 
 // Binds `t` at `index`, or `fallback` when the optional input is absent (the
 // shader never reads it then, but every buffer slot gets a valid binding).
-void bind(id<MTLComputeCommandEncoder> enc, const std::optional<at::Tensor> &t,
-          const at::Tensor &fallback, NSUInteger index) {
+// Not called `bind`: a std::optional argument would pull in std::bind through ADL,
+// which matches an int index better and silently binds nothing.
+void bind_tensor(id<MTLComputeCommandEncoder> enc, const std::optional<at::Tensor> &t,
+                 const at::Tensor &fallback, NSUInteger index) {
   const at::Tensor &u = t.has_value() ? *t : fallback;
   [enc setBuffer:buf(u) offset:off(u) atIndex:index];
 }
 
-void bind(id<MTLComputeCommandEncoder> enc, const at::Tensor &t, NSUInteger index) {
+void bind_tensor(id<MTLComputeCommandEncoder> enc, const at::Tensor &t, NSUInteger index) {
   [enc setBuffer:buf(t) offset:off(t) atIndex:index];
 }
 
@@ -316,20 +318,20 @@ void causal_conv1d_fwd(const at::Tensor &x, const at::Tensor &weight,
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
       [enc setComputePipelineState:pso];
-      bind(enc, x, 0);
-      bind(enc, weight, 1);
-      bind(enc, bias_, weight, 2);
-      bind(enc, seq_idx_, x, 3);
-      bind(enc, initial_states_, x, 4);
-      bind(enc, out, 5);
+      bind_tensor(enc, x, 0);
+      bind_tensor(enc, weight, 1);
+      bind_tensor(enc, bias_, weight, 2);
+      bind_tensor(enc, seq_idx_, x, 3);
+      bind_tensor(enc, initial_states_, x, 4);
+      bind_tensor(enc, out, 5);
       [enc setBytes:&p length:sizeof(p) atIndex:6];
       dispatch_1d(enc, pso, batch * dim * seqlen);
 
       if (final_states_out_.has_value()) {
         [enc setComputePipelineState:fpso];
-        bind(enc, x, 0);
-        bind(enc, initial_states_, x, 4);
-        bind(enc, *final_states_out_, 5);
+        bind_tensor(enc, x, 0);
+        bind_tensor(enc, initial_states_, x, 4);
+        bind_tensor(enc, *final_states_out_, 5);
         [enc setBytes:&p length:sizeof(p) atIndex:6];
         dispatch_1d(enc, fpso, batch * dim * (width - 1));
       }
@@ -445,42 +447,42 @@ void causal_conv1d_bwd(const at::Tensor &x, const at::Tensor &weight,
 
       // dx
       [enc setComputePipelineState:pso];
-      bind(enc, x, 0);
-      bind(enc, weight, 1);
-      bind(enc, bias_, weight, 2);
-      bind(enc, seq_idx_, x, 3);
-      bind(enc, initial_states_, x, 4);
-      bind(enc, dout, 5);
-      bind(enc, dfinal_states_, x, 6);
-      bind(enc, dx, 7);
+      bind_tensor(enc, x, 0);
+      bind_tensor(enc, weight, 1);
+      bind_tensor(enc, bias_, weight, 2);
+      bind_tensor(enc, seq_idx_, x, 3);
+      bind_tensor(enc, initial_states_, x, 4);
+      bind_tensor(enc, dout, 5);
+      bind_tensor(enc, dfinal_states_, x, 6);
+      bind_tensor(enc, dx, 7);
       [enc setBytes:&p length:sizeof(p) atIndex:8];
       dispatch_1d(enc, pso, batch * dim * seqlen);
 
       // dinitial_states
       if (dinitial_states_.has_value()) {
         [enc setComputePipelineState:ipso];
-        bind(enc, x, 0);
-        bind(enc, weight, 1);
-        bind(enc, bias_, weight, 2);
-        bind(enc, seq_idx_, x, 3);
-        bind(enc, initial_states_, x, 4);
-        bind(enc, dout, 5);
-        bind(enc, dfinal_states_, x, 6);
-        bind(enc, *dinitial_states_, 7);
+        bind_tensor(enc, x, 0);
+        bind_tensor(enc, weight, 1);
+        bind_tensor(enc, bias_, weight, 2);
+        bind_tensor(enc, seq_idx_, x, 3);
+        bind_tensor(enc, initial_states_, x, 4);
+        bind_tensor(enc, dout, 5);
+        bind_tensor(enc, dfinal_states_, x, 6);
+        bind_tensor(enc, *dinitial_states_, 7);
         [enc setBytes:&p length:sizeof(p) atIndex:8];
         dispatch_1d(enc, ipso, batch * dim * (width - 1));
       }
 
       // dweight / dbias: one threadgroup per channel.
       [enc setComputePipelineState:wpso];
-      bind(enc, x, 0);
-      bind(enc, weight, 1);
-      bind(enc, bias_, weight, 2);
-      bind(enc, seq_idx_, x, 3);
-      bind(enc, initial_states_, x, 4);
-      bind(enc, dout, 5);
-      bind(enc, dweight, 6);
-      bind(enc, dbias_, dweight, 7);
+      bind_tensor(enc, x, 0);
+      bind_tensor(enc, weight, 1);
+      bind_tensor(enc, bias_, weight, 2);
+      bind_tensor(enc, seq_idx_, x, 3);
+      bind_tensor(enc, initial_states_, x, 4);
+      bind_tensor(enc, dout, 5);
+      bind_tensor(enc, dweight, 6);
+      bind_tensor(enc, dbias_, dweight, 7);
       [enc setBytes:&p length:sizeof(p) atIndex:8];
       NSUInteger tg = std::min<NSUInteger>(kDweightThreads, wpso.maxTotalThreadsPerThreadgroup);
       if (dim > 0) {
@@ -548,13 +550,13 @@ void causal_conv1d_update(const at::Tensor &x, const at::Tensor &conv_state,
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
       [enc setComputePipelineState:pso];
-      bind(enc, x, 0);
-      bind(enc, weight, 1);
-      bind(enc, bias_, weight, 2);
-      bind(enc, conv_state, 3);
-      bind(enc, cache_seqlens_, x, 4);
-      bind(enc, conv_state_indices_, x, 5);
-      bind(enc, out, 6);
+      bind_tensor(enc, x, 0);
+      bind_tensor(enc, weight, 1);
+      bind_tensor(enc, bias_, weight, 2);
+      bind_tensor(enc, conv_state, 3);
+      bind_tensor(enc, cache_seqlens_, x, 4);
+      bind_tensor(enc, conv_state_indices_, x, 5);
+      bind_tensor(enc, out, 6);
       [enc setBytes:&p length:sizeof(p) atIndex:7];
       if (batch > 0 && dim > 0) {
         NSUInteger tg = std::min<NSUInteger>(64, pso.maxTotalThreadsPerThreadgroup);
