@@ -58,43 +58,47 @@ struct CausalConv1dParams {
 
 inline float silu_f(float v) { return v / (1.0f + exp(-v)); }
 
-// Split a flat thread index into (b, c, l). The fastest-moving coordinate
-// follows the memory layout so neighbouring threads touch neighbouring bytes.
-inline void split_bcl(uint idx, constant CausalConv1dParams &p, thread long &b,
-                      thread long &c, thread long &l) {
-  long i = long(idx);
-  if (kChannelLast) {
-    c = i % p.dim;
-    i /= p.dim;
-    l = i % p.seqlen;
-    b = i / p.seqlen;
-  } else {
-    l = i % p.seqlen;
-    i /= p.seqlen;
-    c = i % p.dim;
-    b = i / p.dim;
-  }
+// Kernels over (batch, dim, seqlen) are dispatched on a 3D grid, so no thread
+// has to divide a flat index: 64-bit division dominated the runtime otherwise.
+// The fastest-moving grid axis follows the memory layout so neighbouring
+// threads touch neighbouring bytes.
+inline void grid_bcl(uint3 g, thread int &b, thread int &c, thread int &l) {
+  c = int(kChannelLast ? g.x : g.y);
+  l = int(kChannelLast ? g.y : g.x);
+  b = int(g.z);
+}
+
+// Element offset of (c, l) within one batch entry, in 32 bits (the host checks
+// that it fits). Only the batch offset needs 64 bits, see `batch_ptr`.
+inline uint at_cl(int c, int l, long c_stride, long l_stride) {
+  return uint(c) * uint(c_stride) + uint(l) * uint(l_stride);
+}
+
+template <typename T>
+inline device T *batch_ptr(device T *t, int b, long b_stride) {
+  return t + long(b) * b_stride;
 }
 
 // seq_idx of the virtual padded position `pos` (pos < 0 lies in the initial
 // state, which belongs to the first token's sequence, or to no sequence).
 inline int seq_at(device const int *seq_idx, constant CausalConv1dParams &p,
-                  long b, long pos) {
-  if (pos >= 0) return seq_idx[b * p.seqlen + pos];
-  return kHasInitialStates ? seq_idx[b * p.seqlen] : -1;
+                  int b, int pos) {
+  device const int *s = batch_ptr(seq_idx, b, p.seqlen);
+  if (pos >= 0) return s[pos];
+  return kHasInitialStates ? s[0] : -1;
 }
 
 // x at padded position `pos` of channel (b, c): pos < 0 reads the initial
 // state (or zero padding).
 template <typename T>
 inline float x_at(device const T *x, device const T *init,
-                  constant CausalConv1dParams &p, long b, long c, long pos) {
+                  constant CausalConv1dParams &p, int b, int c, int pos) {
   if (pos >= 0) {
-    return float(x[b * p.x_batch_stride + c * p.x_c_stride + pos * p.x_l_stride]);
+    return float(batch_ptr(x, b, p.x_batch_stride)[at_cl(c, pos, p.x_c_stride, p.x_l_stride)]);
   }
   if (kHasInitialStates) {
-    long k = pos + (kWidth - 1);
-    return float(init[b * p.init_batch_stride + c * p.init_c_stride + k * p.init_l_stride]);
+    int k = pos + (kWidth - 1);
+    return float(batch_ptr(init, b, p.init_batch_stride)[at_cl(c, k, p.init_c_stride, p.init_l_stride)]);
   }
   return 0.0f;
 }
@@ -104,13 +108,13 @@ inline float x_at(device const T *x, device const T *init,
 template <typename T, typename W>
 inline float conv_at(device const T *x, device const W *weight, device const W *bias,
                      device const int *seq_idx, device const T *init,
-                     constant CausalConv1dParams &p, long b, long c, long l) {
+                     constant CausalConv1dParams &p, int b, int c, int l) {
   float acc = kHasBias ? float(bias[c]) : 0.0f;
-  int sid = kHasSeqIdx ? seq_idx[b * p.seqlen + l] : 0;
+  int sid = kHasSeqIdx ? seq_at(seq_idx, p, b, l) : 0;
   for (int j = 0; j < kWidth; ++j) {
-    long pos = l - (kWidth - 1) + j;
+    int pos = l - (kWidth - 1) + j;
     if (kHasSeqIdx && seq_at(seq_idx, p, b, pos) != sid) continue;
-    float wv = float(weight[c * p.w_c_stride + j * p.w_width_stride]);
+    float wv = float(weight[at_cl(c, j, p.w_c_stride, p.w_width_stride)]);
     acc += wv * x_at(x, init, p, b, c, pos);
   }
   return acc;
@@ -121,9 +125,9 @@ template <typename T, typename W>
 inline float grad_pre_at(device const T *x, device const W *weight, device const W *bias,
                          device const int *seq_idx, device const T *init,
                          device const T *dout, constant CausalConv1dParams &p,
-                         long b, long c, long l) {
-  if (kHasSeqIdx && seq_idx[b * p.seqlen + l] < 0) return 0.0f;
-  float g = float(dout[b * p.dout_batch_stride + c * p.dout_c_stride + l * p.dout_l_stride]);
+                         int b, int c, int l) {
+  if (kHasSeqIdx && seq_at(seq_idx, p, b, l) < 0) return 0.0f;
+  float g = float(batch_ptr(dout, b, p.dout_batch_stride)[at_cl(c, l, p.dout_c_stride, p.dout_l_stride)]);
   if (kSilu) {
     float pre = conv_at(x, weight, bias, seq_idx, init, p, b, c, l);
     float s = 1.0f / (1.0f + exp(-pre));
@@ -143,12 +147,11 @@ kernel void causal_conv1d_fwd(device const T *x [[buffer(0)]],
                               device const T *init [[buffer(4)]],
                               device T *out [[buffer(5)]],
                               constant CausalConv1dParams &p [[buffer(6)]],
-                              uint idx [[thread_position_in_grid]]) {
-  long b, c, l;
-  split_bcl(idx, p, b, c, l);
-  if (b >= p.batch) return;
-  device T *o = out + b * p.out_batch_stride + c * p.out_c_stride + l * p.out_l_stride;
-  if (kHasSeqIdx && seq_idx[b * p.seqlen + l] < 0) {
+                              uint3 g [[thread_position_in_grid]]) {
+  int b, c, l;
+  grid_bcl(g, b, c, l);
+  device T *o = batch_ptr(out, b, p.out_batch_stride) + at_cl(c, l, p.out_c_stride, p.out_l_stride);
+  if (kHasSeqIdx && seq_at(seq_idx, p, b, l) < 0) {
     *o = T(0.0f);
     return;
   }
@@ -163,15 +166,9 @@ kernel void causal_conv1d_final_states(device const T *x [[buffer(0)]],
                                        device const T *init [[buffer(4)]],
                                        device T *final_states [[buffer(5)]],
                                        constant CausalConv1dParams &p [[buffer(6)]],
-                                       uint idx [[thread_position_in_grid]]) {
-  long n = kWidth - 1;
-  long i = long(idx);
-  long k = i % n;
-  i /= n;
-  long c = i % p.dim;
-  long b = i / p.dim;
-  if (b >= p.batch) return;
-  long pos = p.seqlen - (kWidth - 1) + k;
+                                       uint3 g [[thread_position_in_grid]]) {
+  int k = int(g.x), c = int(g.y), b = int(g.z);
+  int pos = int(p.seqlen) - (kWidth - 1) + k;
   final_states[b * p.final_batch_stride + c * p.final_c_stride + k * p.final_l_stride] =
       T(x_at(x, init, p, b, c, pos));
 }
@@ -192,17 +189,16 @@ kernel void causal_conv1d_bwd_dx(device const T *x [[buffer(0)]],
                                  device const T *dfinal [[buffer(6)]],
                                  device T *dx [[buffer(7)]],
                                  constant CausalConv1dParams &p [[buffer(8)]],
-                                 uint idx [[thread_position_in_grid]]) {
-  long b, c, l;
-  split_bcl(idx, p, b, c, l);
-  if (b >= p.batch) return;
+                                 uint3 g [[thread_position_in_grid]]) {
+  int b, c, l;
+  grid_bcl(g, b, c, l);
   int sid = kHasSeqIdx ? seq_idx[b * p.seqlen + l] : 0;
   float acc = 0.0f;
   for (int j = 0; j < kWidth; ++j) {
     long lo = l + (kWidth - 1) - j;
     if (lo >= p.seqlen) continue;
     if (kHasSeqIdx && seq_idx[b * p.seqlen + lo] != sid) continue;
-    float wv = float(weight[c * p.w_c_stride + j * p.w_width_stride]);
+    float wv = float(weight[at_cl(c, j, p.w_c_stride, p.w_width_stride)]);
     acc += wv * grad_pre_at(x, weight, bias, seq_idx, init, dout, p, b, c, lo);
   }
   if (kHasDFinalStates) {
@@ -226,21 +222,15 @@ kernel void causal_conv1d_bwd_dinit(device const T *x [[buffer(0)]],
                                     device const T *dfinal [[buffer(6)]],
                                     device T *dinit [[buffer(7)]],
                                     constant CausalConv1dParams &p [[buffer(8)]],
-                                    uint idx [[thread_position_in_grid]]) {
-  long n = kWidth - 1;
-  long i = long(idx);
-  long k = i % n;
-  i /= n;
-  long c = i % p.dim;
-  long b = i / p.dim;
-  if (b >= p.batch) return;
+                                    uint3 g [[thread_position_in_grid]]) {
+  int k = int(g.x), c = int(g.y), b = int(g.z);
   int sid = kHasSeqIdx ? seq_idx[b * p.seqlen] : 0;  // the state's sequence
   float acc = 0.0f;
   for (int j = 0; j < kWidth; ++j) {
     long lo = k - j;
     if (lo < 0 || lo >= p.seqlen) continue;
     if (kHasSeqIdx && seq_idx[b * p.seqlen + lo] != sid) continue;
-    float wv = float(weight[c * p.w_c_stride + j * p.w_width_stride]);
+    float wv = float(weight[at_cl(c, j, p.w_c_stride, p.w_width_stride)]);
     acc += wv * grad_pre_at(x, weight, bias, seq_idx, init, dout, p, b, c, lo);
   }
   if (kHasDFinalStates) {
@@ -394,17 +384,17 @@ kernel void causal_conv1d_update(device const T *x [[buffer(0)]],
   template [[host_name("causal_conv1d_fwd_" #TN "_" #WN)]] kernel void                     \
   causal_conv1d_fwd<T, W>(device const T *, device const W *, device const W *,             \
                           device const int *, device const T *, device T *,                 \
-                          constant CausalConv1dParams &, uint);                             \
+                          constant CausalConv1dParams &, uint3);                            \
   template [[host_name("causal_conv1d_bwd_dx_" #TN "_" #WN)]] kernel void                  \
   causal_conv1d_bwd_dx<T, W>(device const T *, device const W *, device const W *,          \
                              device const int *, device const T *, device const T *,        \
                              device const T *, device T *, constant CausalConv1dParams &,   \
-                             uint);                                                         \
+                             uint3);                                                        \
   template [[host_name("causal_conv1d_bwd_dinit_" #TN "_" #WN)]] kernel void               \
   causal_conv1d_bwd_dinit<T, W>(device const T *, device const W *, device const W *,       \
                                 device const int *, device const T *, device const T *,     \
                                 device const T *, device T *,                               \
-                                constant CausalConv1dParams &, uint);                       \
+                                constant CausalConv1dParams &, uint3);                      \
   template [[host_name("causal_conv1d_bwd_dweight_" #TN "_" #WN)]] kernel void             \
   causal_conv1d_bwd_dweight<T, W>(device const T *, device const W *, device const W *,     \
                                   device const int *, device const T *, device const T *,   \
@@ -419,7 +409,7 @@ kernel void causal_conv1d_update(device const T *x [[buffer(0)]],
 #define CC1D_INST_T(T, TN)                                                                 \
   template [[host_name("causal_conv1d_final_states_" #TN)]] kernel void                    \
   causal_conv1d_final_states<T>(device const T *, device const T *, device T *,             \
-                                constant CausalConv1dParams &, uint);                       \
+                                constant CausalConv1dParams &, uint3);                      \
   CC1D_INST_TW(T, TN, float, f32)                                                          \
   CC1D_INST_TW(T, TN, half, f16)                                                           \
   CC1D_INST_TW(T, TN, bfloat, bf16)

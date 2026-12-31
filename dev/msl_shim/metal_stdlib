@@ -12,6 +12,7 @@
 #define threadgroup
 typedef unsigned int uint;
 struct uint2 { uint x, y; };
+struct uint3 { uint x, y, z; };
 struct half { float v; half() = default; half(float f) : v(f) {} operator float() const { return v; } };
 struct bfloat { float v; bfloat() = default; bfloat(float f) : v(f) {} operator float() const { return v; } };
 namespace metal {

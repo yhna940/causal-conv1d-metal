@@ -193,16 +193,34 @@ void bind_tensor(id<MTLComputeCommandEncoder> enc, const at::Tensor &t, NSUInteg
   [enc setBuffer:buf(t) offset:off(t) atIndex:index];
 }
 
-void check_grid(int64_t n) {
-  TORCH_CHECK(n < (int64_t(1) << 32), "causal_conv1d: tensor too large for one dispatch");
+// The shader computes offsets within one batch entry in 32 bits.
+void check_span(const at::Tensor &t, const char *name) {
+  int64_t last = 0;
+  for (int64_t d = 1; d < t.dim(); ++d) last += std::max<int64_t>(t.size(d) - 1, 0) * t.stride(d);
+  TORCH_CHECK(last < (int64_t(1) << 32) && t.size(1) <= INT32_MAX && t.size(-1) <= INT32_MAX,
+              "causal_conv1d: ", name, " is too large (one batch entry must span fewer than 2^32 elements)");
 }
 
 // Called inside the stream's queue: must not throw.
-void dispatch_1d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
-                 int64_t n) {
-  if (n <= 0) return;
-  NSUInteger tg = std::min<NSUInteger>(kThreads, pso.maxTotalThreadsPerThreadgroup);
-  [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+void dispatch_3d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso, int64_t nx,
+                 int64_t ny, int64_t nz) {
+  if (nx <= 0 || ny <= 0 || nz <= 0) return;
+  const NSUInteger n = std::min<NSUInteger>(kThreads, pso.maxTotalThreadsPerThreadgroup);
+  const NSUInteger tx = std::min<NSUInteger>(n, nx);
+  const NSUInteger ty = std::min<NSUInteger>(n / tx, ny);
+  const NSUInteger tz = std::min<NSUInteger>(n / (tx * ty), nz);
+  [enc dispatchThreads:MTLSizeMake((NSUInteger)nx, (NSUInteger)ny, (NSUInteger)nz)
+      threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+}
+
+// One thread per (batch, dim, seqlen) element; must match grid_bcl in the shader.
+void dispatch_bcl(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso, const Spec &s,
+                  int64_t batch, int64_t dim, int64_t seqlen) {
+  if (s.channel_last) {
+    dispatch_3d(enc, pso, dim, seqlen, batch);
+  } else {
+    dispatch_3d(enc, pso, seqlen, dim, batch);
+  }
 }
 
 void check_mps(const at::Tensor &t, const char *name) {
@@ -307,7 +325,10 @@ void causal_conv1d_fwd(const at::Tensor &x, const at::Tensor &weight,
   }
 
   // Pipelines are built (and may throw) before entering the stream's queue.
-  check_grid(batch * dim * seqlen);
+  check_span(x, "x");
+  check_span(out, "out");
+  if (initial_states_.has_value()) check_span(*initial_states_, "initial_states");
+  if (final_states_out_.has_value()) check_span(*final_states_out_, "final_states_out");
   id<MTLComputePipelineState> pso = pipeline(kname("causal_conv1d_fwd", x, weight), s);
   id<MTLComputePipelineState> fpso =
       final_states_out_.has_value()
@@ -325,7 +346,7 @@ void causal_conv1d_fwd(const at::Tensor &x, const at::Tensor &weight,
       bind_tensor(enc, initial_states_, x, 4);
       bind_tensor(enc, out, 5);
       [enc setBytes:&p length:sizeof(p) atIndex:6];
-      dispatch_1d(enc, pso, batch * dim * seqlen);
+      dispatch_bcl(enc, pso, s, batch, dim, seqlen);
 
       if (final_states_out_.has_value()) {
         [enc setComputePipelineState:fpso];
@@ -333,7 +354,7 @@ void causal_conv1d_fwd(const at::Tensor &x, const at::Tensor &weight,
         bind_tensor(enc, initial_states_, x, 4);
         bind_tensor(enc, *final_states_out_, 5);
         [enc setBytes:&p length:sizeof(p) atIndex:6];
-        dispatch_1d(enc, fpso, batch * dim * (width - 1));
+        dispatch_3d(enc, fpso, width - 1, dim, batch);
       }
     }
   });
@@ -434,7 +455,12 @@ void causal_conv1d_bwd(const at::Tensor &x, const at::Tensor &weight,
     p.dinit_l_stride = di.stride(2);
   }
 
-  check_grid(batch * dim * seqlen);
+  check_span(x, "x");
+  check_span(dout, "dout");
+  check_span(dx, "dx");
+  if (initial_states_.has_value()) check_span(*initial_states_, "initial_states");
+  if (dfinal_states_.has_value()) check_span(*dfinal_states_, "dfinal_states");
+  if (dinitial_states_.has_value()) check_span(*dinitial_states_, "dinitial_states");
   id<MTLComputePipelineState> pso = pipeline(kname("causal_conv1d_bwd_dx", x, weight), s);
   id<MTLComputePipelineState> ipso =
       dinitial_states_.has_value() ? pipeline(kname("causal_conv1d_bwd_dinit", x, weight), s)
@@ -456,7 +482,7 @@ void causal_conv1d_bwd(const at::Tensor &x, const at::Tensor &weight,
       bind_tensor(enc, dfinal_states_, x, 6);
       bind_tensor(enc, dx, 7);
       [enc setBytes:&p length:sizeof(p) atIndex:8];
-      dispatch_1d(enc, pso, batch * dim * seqlen);
+      dispatch_bcl(enc, pso, s, batch, dim, seqlen);
 
       // dinitial_states
       if (dinitial_states_.has_value()) {
@@ -470,7 +496,7 @@ void causal_conv1d_bwd(const at::Tensor &x, const at::Tensor &weight,
         bind_tensor(enc, dfinal_states_, x, 6);
         bind_tensor(enc, *dinitial_states_, 7);
         [enc setBytes:&p length:sizeof(p) atIndex:8];
-        dispatch_1d(enc, ipso, batch * dim * (width - 1));
+        dispatch_3d(enc, ipso, width - 1, dim, batch);
       }
 
       // dweight / dbias: one threadgroup per channel.
