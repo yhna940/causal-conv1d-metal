@@ -54,6 +54,8 @@ struct CausalConv1dParams {
   // Update (decode).
   long state_batch_stride, state_c_stride, state_l_stride;
   long state_len;
+
+  long num_chunks;  // backward: ceil(seqlen / CC1D_BWD_CHUNK)
 };
 
 inline float silu_f(float v) { return v / (1.0f + exp(-v)); }
@@ -177,8 +179,13 @@ kernel void causal_conv1d_final_states(device const T *x [[buffer(0)]],
 // Backward.
 // ---------------------------------------------------------------------------
 
-// dx: one thread per input element. Output position lo = l + (width-1) - j
-// reads x[l] through tap j.
+// dx plus per-chunk partial sums of dweight / dbias. One thread per (batch,
+// channel, chunk of CC1D_BWD_CHUNK positions), sliding along seqlen with the
+// last `kWidth` inputs and output gradients in registers, so the conv and the
+// activation gradient are evaluated once per position instead of once per tap.
+// The thread runs width-1 positions past its chunk: x[l] feeds outputs
+// l .. l+width-1.
+#define CC1D_BWD_CHUNK 64
 template <typename T, typename W>
 kernel void causal_conv1d_bwd_dx(device const T *x [[buffer(0)]],
                                  device const W *weight [[buffer(1)]],
@@ -189,25 +196,86 @@ kernel void causal_conv1d_bwd_dx(device const T *x [[buffer(0)]],
                                  device const T *dfinal [[buffer(6)]],
                                  device T *dx [[buffer(7)]],
                                  constant CausalConv1dParams &p [[buffer(8)]],
+                                 device float *partial [[buffer(9)]],
                                  uint3 g [[thread_position_in_grid]]) {
-  int b, c, l;
-  grid_bcl(g, b, c, l);
-  int sid = kHasSeqIdx ? seq_idx[b * p.seqlen + l] : 0;
-  float acc = 0.0f;
+  const int c = int(kChannelLast ? g.x : g.y);
+  const int chunk = int(kChannelLast ? g.y : g.x);
+  const int b = int(g.z);
+  const int seqlen = int(p.seqlen);
+  const int start = chunk * CC1D_BWD_CHUNK;
+  const int end = min(start + CC1D_BWD_CHUNK, seqlen);
+
+  device const T *dout_b = batch_ptr(dout, b, p.dout_batch_stride);
+  device const T *dfinal_b = batch_ptr(dfinal, b, p.dfinal_batch_stride);
+  device T *dx_b = batch_ptr(dx, b, p.dx_batch_stride);
+
+  float wv[CC1D_MAX_WIDTH];
+  float xw[CC1D_MAX_WIDTH];  // x at positions i-(kWidth-1) .. i
+  float gw[CC1D_MAX_WIDTH];  // pre-activation gradient at the same positions
+  int sw[CC1D_MAX_WIDTH];    // seq_idx at the same positions
+  float dw[CC1D_MAX_WIDTH];
   for (int j = 0; j < kWidth; ++j) {
-    long lo = l + (kWidth - 1) - j;
-    if (lo >= p.seqlen) continue;
-    if (kHasSeqIdx && seq_idx[b * p.seqlen + lo] != sid) continue;
-    float wv = float(weight[at_cl(c, j, p.w_c_stride, p.w_width_stride)]);
-    acc += wv * grad_pre_at(x, weight, bias, seq_idx, init, dout, p, b, c, lo);
+    wv[j] = float(weight[at_cl(c, j, p.w_c_stride, p.w_width_stride)]);
+    gw[j] = 0.0f;
+    dw[j] = 0.0f;
   }
-  if (kHasDFinalStates) {
-    long k = l - (p.seqlen - (kWidth - 1));
-    if (k >= 0) {
-      acc += float(dfinal[b * p.dfinal_batch_stride + c * p.dfinal_c_stride + k * p.dfinal_l_stride]);
+  for (int j = 1; j < kWidth; ++j) {  // slot 0 is shifted out below
+    int pos = start - kWidth + j;
+    xw[j] = x_at(x, init, p, b, c, pos);
+    sw[j] = kHasSeqIdx ? seq_at(seq_idx, p, b, pos) : 0;
+  }
+  xw[0] = 0.0f;
+  sw[0] = 0;
+  const float bias_v = kHasBias ? float(bias[c]) : 0.0f;
+  float db = 0.0f;
+
+  for (int i = start; i < end + kWidth - 1; ++i) {
+    for (int j = 0; j < kWidth - 1; ++j) {
+      xw[j] = xw[j + 1];
+      gw[j] = gw[j + 1];
+      if (kHasSeqIdx) sw[j] = sw[j + 1];
     }
+    float gi = 0.0f;
+    if (i < seqlen) {
+      xw[kWidth - 1] = x_at(x, init, p, b, c, i);
+      const int sid = kHasSeqIdx ? seq_at(seq_idx, p, b, i) : 0;
+      if (kHasSeqIdx) sw[kWidth - 1] = sid;
+      gi = float(dout_b[at_cl(c, i, p.dout_c_stride, p.dout_l_stride)]);
+      if (kSilu) {
+        float pre = bias_v;
+        for (int j = 0; j < kWidth; ++j) {
+          if (!kHasSeqIdx || sw[j] == sid) pre += wv[j] * xw[j];
+        }
+        float s = 1.0f / (1.0f + exp(-pre));
+        gi *= s * (1.0f + pre * (1.0f - s));
+      }
+      if (kHasSeqIdx && sid < 0) gi = 0.0f;
+      if (i < end) {
+        db += gi;
+        for (int j = 0; j < kWidth; ++j) {
+          if (!kHasSeqIdx || sw[j] == sid) dw[j] += gi * xw[j];
+        }
+      }
+    }
+    gw[kWidth - 1] = gi;  // zero past the end, so stale xw/sw slots are harmless
+
+    const int l = i - (kWidth - 1);
+    if (l < start) continue;
+    float acc = 0.0f;
+    for (int j = 0; j < kWidth; ++j) {
+      if (!kHasSeqIdx || sw[j] == sw[0]) acc += wv[kWidth - 1 - j] * gw[j];
+    }
+    if (kHasDFinalStates) {
+      const int k = l - (seqlen - (kWidth - 1));
+      if (k >= 0) acc += float(dfinal_b[at_cl(c, k, p.dfinal_c_stride, p.dfinal_l_stride)]);
+    }
+    dx_b[at_cl(c, l, p.dx_c_stride, p.dx_l_stride)] = T(acc);
   }
-  dx[b * p.dx_batch_stride + c * p.dx_c_stride + l * p.dx_l_stride] = T(acc);
+
+  // partial: (batch * num_chunks, width + 1, dim), the last row holds dbias.
+  device float *out = partial + (long(b) * p.num_chunks + chunk) * (p.width + 1) * p.dim + c;
+  for (int j = 0; j < kWidth; ++j) out[uint(j) * uint(p.dim)] = dw[j];
+  out[uint(kWidth) * uint(p.dim)] = db;
 }
 
 // dinitial_states: one thread per (b, c, k), k in [0, width-1). Padded
@@ -243,63 +311,25 @@ kernel void causal_conv1d_bwd_dinit(device const T *x [[buffer(0)]],
   dinit[b * p.dinit_batch_stride + c * p.dinit_c_stride + k * p.dinit_l_stride] = T(acc);
 }
 
-// dweight / dbias: one threadgroup per channel reduces over (batch, seqlen).
-// Deterministic: fixed per-thread order, then a fixed tree reduction. Adds
-// into dweight/dbias (fp32), like the CUDA kernel.
-#define CC1D_DW_THREADS 256
-template <typename T, typename W>
-kernel void causal_conv1d_bwd_dweight(device const T *x [[buffer(0)]],
-                                      device const W *weight [[buffer(1)]],
-                                      device const W *bias [[buffer(2)]],
-                                      device const int *seq_idx [[buffer(3)]],
-                                      device const T *init [[buffer(4)]],
-                                      device const T *dout [[buffer(5)]],
-                                      device float *dweight [[buffer(6)]],
-                                      device float *dbias [[buffer(7)]],
-                                      constant CausalConv1dParams &p [[buffer(8)]],
-                                      uint c_u [[threadgroup_position_in_grid]],
-                                      uint tid [[thread_position_in_threadgroup]],
-                                      uint ntg [[threads_per_threadgroup]],
-                                      uint simd_lane [[thread_index_in_simdgroup]],
-                                      uint simd_id [[simdgroup_index_in_threadgroup]],
-                                      uint nsimd [[simdgroups_per_threadgroup]]) {
-  threadgroup float partial[CC1D_MAX_WIDTH + 1][32];
-  long c = long(c_u);
-  float dw[CC1D_MAX_WIDTH];
-  for (int j = 0; j < CC1D_MAX_WIDTH; ++j) dw[j] = 0.0f;
-  float db = 0.0f;
-  long total = p.batch * p.seqlen;
-  for (long i = long(tid); i < total; i += long(ntg)) {
-    long b = i / p.seqlen;
-    long l = i % p.seqlen;
-    float g = grad_pre_at(x, weight, bias, seq_idx, init, dout, p, b, c, l);
-    db += g;
-    int sid = kHasSeqIdx ? seq_idx[b * p.seqlen + l] : 0;
-    for (int j = 0; j < kWidth; ++j) {
-      long pos = l - (kWidth - 1) + j;
-      if (kHasSeqIdx && seq_at(seq_idx, p, b, pos) != sid) continue;
-      dw[j] += g * x_at(x, init, p, b, c, pos);
-    }
-  }
-  // simdgroup reduce, then across simdgroups through threadgroup memory.
-  for (int j = 0; j < kWidth; ++j) {
-    float v = simd_sum(dw[j]);
-    if (simd_lane == 0) partial[j][simd_id] = v;
-  }
-  float vb = simd_sum(db);
-  if (simd_lane == 0) partial[CC1D_MAX_WIDTH][simd_id] = vb;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) {
-    for (int j = 0; j < kWidth; ++j) {
-      float s = 0.0f;
-      for (uint k = 0; k < nsimd; ++k) s += partial[j][k];
-      dweight[c * p.dw_c_stride + j * p.dw_width_stride] += s;
-    }
-    if (kHasBias) {
-      float s = 0.0f;
-      for (uint k = 0; k < nsimd; ++k) s += partial[CC1D_MAX_WIDTH][k];
-      dbias[c] += s;
-    }
+// dweight / dbias: one thread per (channel, tap) sums the partials of
+// causal_conv1d_bwd_dx over all chunks in a fixed order, so the result is
+// deterministic. Adds into dweight/dbias (fp32), like the CUDA kernel.
+kernel void causal_conv1d_bwd_reduce(device const float *partial [[buffer(0)]],
+                                     device float *dweight [[buffer(1)]],
+                                     device float *dbias [[buffer(2)]],
+                                     constant CausalConv1dParams &p [[buffer(3)]],
+                                     uint2 g [[thread_position_in_grid]]) {
+  const int c = int(g.x);
+  const int j = int(g.y);
+  const long step = (p.width + 1) * p.dim;
+  device const float *in = partial + long(j) * p.dim + c;
+  const int n = int(p.batch * p.num_chunks);
+  float acc = 0.0f;
+  for (int i = 0; i < n; ++i) acc += in[long(i) * step];
+  if (j < int(p.width)) {
+    dweight[at_cl(c, j, p.dw_c_stride, p.dw_width_stride)] += acc;
+  } else {
+    dbias[c] += acc;
   }
 }
 
@@ -389,18 +419,12 @@ kernel void causal_conv1d_update(device const T *x [[buffer(0)]],
   causal_conv1d_bwd_dx<T, W>(device const T *, device const W *, device const W *,          \
                              device const int *, device const T *, device const T *,        \
                              device const T *, device T *, constant CausalConv1dParams &,   \
-                             uint3);                                                        \
+                             device float *, uint3);                                                        \
   template [[host_name("causal_conv1d_bwd_dinit_" #TN "_" #WN)]] kernel void               \
   causal_conv1d_bwd_dinit<T, W>(device const T *, device const W *, device const W *,       \
                                 device const int *, device const T *, device const T *,     \
                                 device const T *, device T *,                               \
                                 constant CausalConv1dParams &, uint3);                      \
-  template [[host_name("causal_conv1d_bwd_dweight_" #TN "_" #WN)]] kernel void             \
-  causal_conv1d_bwd_dweight<T, W>(device const T *, device const W *, device const W *,     \
-                                  device const int *, device const T *, device const T *,   \
-                                  device float *, device float *,                           \
-                                  constant CausalConv1dParams &, uint, uint, uint, uint,    \
-                                  uint, uint);                                              \
   template [[host_name("causal_conv1d_update_" #TN "_" #WN)]] kernel void                  \
   causal_conv1d_update<T, W>(device const T *, device const W *, device const W *,          \
                              device T *, device const int *, device const int *,            \

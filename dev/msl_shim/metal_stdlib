@@ -19,5 +19,6 @@ namespace metal {
 enum class mem_flags { mem_none, mem_threadgroup, mem_device };
 inline void threadgroup_barrier(mem_flags) {}
 inline float exp(float x) { return std::exp(x); }
+inline int min(int a, int b) { return a < b ? a : b; }
 inline float simd_sum(float x) { return x; }
 }

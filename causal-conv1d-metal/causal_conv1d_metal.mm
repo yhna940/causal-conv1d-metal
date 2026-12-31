@@ -59,11 +59,13 @@ struct CausalConv1dParams {
 
   int64_t state_batch_stride, state_c_stride, state_l_stride;
   int64_t state_len;
+
+  int64_t num_chunks;
 };
 
 constexpr int kMaxWidth = 8;
 constexpr NSUInteger kThreads = 256;
-constexpr NSUInteger kDweightThreads = 256;
+constexpr int64_t kBwdChunk = 64;  // must match CC1D_BWD_CHUNK in causal_conv1d.metal
 
 // Function constant indices, see causal_conv1d.metal.
 struct Spec {
@@ -465,13 +467,19 @@ void causal_conv1d_bwd(const at::Tensor &x, const at::Tensor &weight,
   id<MTLComputePipelineState> ipso =
       dinitial_states_.has_value() ? pipeline(kname("causal_conv1d_bwd_dinit", x, weight), s)
                                    : nil;
-  id<MTLComputePipelineState> wpso = pipeline(kname("causal_conv1d_bwd_dweight", x, weight), s);
+  id<MTLComputePipelineState> rpso = pipeline("causal_conv1d_bwd_reduce", s);
+
+  // Per-chunk partial sums of dweight / dbias, freed (back to the MPS allocator,
+  // which keeps stream order) once the work is encoded.
+  p.num_chunks = (seqlen + kBwdChunk - 1) / kBwdChunk;
+  const at::Tensor partial =
+      at::empty({batch * p.num_chunks, width + 1, dim}, dweight.options().dtype(at::kFloat));
   at::mps::MPSStream *stream = at::mps::getCurrentMPSStream();
   dispatch_sync(stream->queue(), ^{
     @autoreleasepool {
       id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
 
-      // dx
+      // dx and the dweight / dbias partial sums, one thread per chunk
       [enc setComputePipelineState:pso];
       bind_tensor(enc, x, 0);
       bind_tensor(enc, weight, 1);
@@ -482,7 +490,8 @@ void causal_conv1d_bwd(const at::Tensor &x, const at::Tensor &weight,
       bind_tensor(enc, dfinal_states_, x, 6);
       bind_tensor(enc, dx, 7);
       [enc setBytes:&p length:sizeof(p) atIndex:8];
-      dispatch_bcl(enc, pso, s, batch, dim, seqlen);
+      bind_tensor(enc, partial, 9);
+      dispatch_bcl(enc, pso, s, batch, dim, p.num_chunks);
 
       // dinitial_states
       if (dinitial_states_.has_value()) {
@@ -499,22 +508,14 @@ void causal_conv1d_bwd(const at::Tensor &x, const at::Tensor &weight,
         dispatch_3d(enc, ipso, width - 1, dim, batch);
       }
 
-      // dweight / dbias: one threadgroup per channel.
-      [enc setComputePipelineState:wpso];
-      bind_tensor(enc, x, 0);
-      bind_tensor(enc, weight, 1);
-      bind_tensor(enc, bias_, weight, 2);
-      bind_tensor(enc, seq_idx_, x, 3);
-      bind_tensor(enc, initial_states_, x, 4);
-      bind_tensor(enc, dout, 5);
-      bind_tensor(enc, dweight, 6);
-      bind_tensor(enc, dbias_, dweight, 7);
-      [enc setBytes:&p length:sizeof(p) atIndex:8];
-      NSUInteger tg = std::min<NSUInteger>(kDweightThreads, wpso.maxTotalThreadsPerThreadgroup);
-      if (dim > 0) {
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)dim, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-      }
+      // dweight / dbias from the partial sums the dx kernel wrote.
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      [enc setComputePipelineState:rpso];
+      bind_tensor(enc, partial, 0);
+      bind_tensor(enc, dweight, 1);
+      bind_tensor(enc, dbias_, dweight, 2);
+      [enc setBytes:&p length:sizeof(p) atIndex:3];
+      dispatch_3d(enc, rpso, dim, width + (dbias_.has_value() ? 1 : 0), 1);
     }
   });
 }
