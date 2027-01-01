@@ -1,65 +1,48 @@
----
-license: bsd-3-clause
-tags:
-  - kernel
-  - metal
----
+# causal-conv1d-metal
 
-## causal-conv1d (Metal)
+[causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) (Tri Dao) for Apple silicon (PyTorch MPS): the
+depthwise causal convolution of Mamba and other state-space models, with forward, backward and decode kernels and
+the API of [kernels-community/causal-conv1d](https://huggingface.co/kernels-community/causal-conv1d). Together
+with [selective-scan-metal](https://github.com/yhna940/selective-scan-metal) it makes Mamba training and inference
+practical on a Mac.
 
-Apple Metal (MPS) port of [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d/) by Tri Dao,
-the depthwise causal conv used by Mamba / Mamba2 and other SSM models. There is no Metal build of
-this op on the Hub yet; on a Mac, models fall back to a padded `F.conv1d` and a roll-and-sum decode
-update.
+## Install and use
 
-Same Python API and op schemas as
-[kernels-community/causal-conv1d](https://huggingface.co/kernels-community/causal-conv1d), so it is a
-drop-in for code that already calls that kernel:
-
-- `causal_conv1d_fn(x, weight, bias=None, seq_idx=None, initial_states=None, return_final_states=False, final_states_out=None, activation=None, dilation=1)` with autograd (forward and backward kernels)
-- `causal_conv1d_update(x, conv_state, weight, bias=None, activation=None, cache_seqlens=None, conv_state_indices=None)` for decode, including the circular-buffer and continuous-batching modes
-- `causal_conv1d_varlen_states(x, cu_seqlens, state_len)` (torch implementation on MPS)
-
-Supported: width 2 to 8, input and weight each in fp32 / fp16 / bf16, channel-first and
-channel-last layouts (any strides), bias, SiLU, `seq_idx` (packed varlen), initial / final states.
-All math is fp32. The dweight / dbias reduction is deterministic.
-
-## Usage
+```bash
+pip install torch kernels
+```
 
 ```python
 import torch
 from kernels import get_kernel
 
-causal_conv1d = get_kernel("yhna/causal-conv1d-metal", version=1, trust_remote_code=True)
+# trust_remote_code: yhna is not a trusted kernel publisher on the Hub.
+cc = get_kernel("yhna/causal-conv1d-metal", version=0, trust_remote_code=True)
 
-x = torch.randn(2, 64, 128, device="mps", dtype=torch.float16)   # (batch, dim, seqlen)
-weight = torch.randn(64, 4, device="mps")                          # (dim, width)
+x = torch.randn(2, 64, 128, device="mps", dtype=torch.float16)  # (batch, dim, seqlen)
+weight = torch.randn(64, 4, device="mps")                         # (dim, width)
 bias = torch.randn(64, device="mps")
-
-out = causal_conv1d.causal_conv1d_fn(x, weight, bias, activation="silu")
+out = cc.causal_conv1d_fn(x, weight, bias, activation="silu")
 ```
 
-## Development
+Needs macOS 26 or later. Use in a transformers Mamba model, and building from source:
+**[yhna940.github.io/causal-conv1d-metal](https://yhna940.github.io/causal-conv1d-metal/)**
 
-Local build from a checkout, without Nix or the Metal toolchain (macOS on Apple silicon, PyTorch with
-MPS, Xcode command line tools):
+## Numbers
 
-```bash
-pip install torch pytest einops numpy
-python dev/build_local.py                     # JIT build + smoke test
-python -m pytest -q tests                     # full upstream test grid on MPS
-python dev/bench_mps.py --json bench.json     # kernel vs PyTorch MPS fallback
-```
+M4 16 GB, torch 2.16, width 4, against transformers' PyTorch fallback:
 
-Without a Mac, `CAUSAL_CONV1D_BACKEND=emulate CC1D_QUICK=1 python -m pytest -q tests` runs the same
-tests against a CPU emulation of the kernel math (`dev/emulate.py`), and
-`dev/check_msl_linux.sh` type-checks the shader as C++. Neither runs Metal code.
+| | Speedup |
+|---|---|
+| Forward | 2.3 to 3.3x |
+| Forward and backward | 4.6 to 6.1x |
+| Decode update | 2.7 to 4.2x |
 
-Hub build: `kernel-builder build` (needs Nix, Xcode 26 and the Metal toolchain, see the
-[kernels docs](https://huggingface.co/docs/kernels)); then
-`CAUSAL_CONV1D_BACKEND=local python -m pytest -q tests`.
+In mamba-130m with selective-scan-metal it saves another 6% of a training step, which is about 1 s for 2048
+tokens where the PyTorch path runs out of memory.
+[All benchmarks](https://yhna940.github.io/causal-conv1d-metal/benchmarks/).
 
 ## License
 
-BSD-3-Clause, same as upstream causal-conv1d. The Python interface and tests are adapted from
-`Dao-AILab/causal-conv1d` and `kernels-community/causal-conv1d`.
+BSD-3-Clause, same as upstream causal-conv1d (see `LICENSE` and `AUTHORS`). The Python interface and tests are
+adapted from `Dao-AILab/causal-conv1d` and `kernels-community/causal-conv1d`.
