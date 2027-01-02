@@ -42,6 +42,14 @@ In mamba-130m with selective-scan-metal it saves another 6% of a training step, 
 tokens where the PyTorch path runs out of memory.
 [All benchmarks](https://yhna940.github.io/causal-conv1d-metal/benchmarks/).
 
+Part of a set of Mac kernels for models that transformers runs with CUDA-only kernels:
+[gated-delta-metal](https://github.com/yhna940/gated-delta-metal),
+[rmsnormgated-metal](https://github.com/yhna940/rmsnormgated-metal),
+[mamba2-scan-metal](https://github.com/yhna940/mamba2-scan-metal),
+[selective-scan-metal](https://github.com/yhna940/selective-scan-metal),
+[rmsnorm-metal](https://github.com/yhna940/rmsnorm-metal),
+[rotary-metal](https://github.com/yhna940/rotary-metal).
+
 ## License
 
 BSD-3-Clause, same as upstream causal-conv1d (see `LICENSE` and `AUTHORS`). The Python interface and tests are
